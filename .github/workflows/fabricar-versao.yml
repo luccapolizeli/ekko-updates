@@ -1,6 +1,8 @@
 name: Fabricar versão do Ekko
 # Por pedido do dono, de qualquer lugar: gh workflow run fabricar-versao.yml --repo luccapolizeli/ekko-updates
 # Fabrica o app numa máquina Mac do GitHub (grátis em repositório público) e deixa a versão como RASCUNHO aqui.
+# Depois, em máquinas Linux do GitHub (x64 e arm64), a versão para servidores (ekko-server-linux-*.tar.gz, a que o
+# install-linux.sh e o "Adicionar VPS" do app baixam), do mesmo commit, anexada ao mesmo rascunho.
 # Publicar continua sendo um passo à parte. Cada execução espera a aprovação do dono (ambiente "ekko-release").
 # Segredos do ambiente (nunca aparecem nos registros):
 #   EKKO_SOURCE_DEPLOY_KEY  chave só de leitura do código privado (luccapolizeli/plz-ekko)
@@ -17,6 +19,8 @@ jobs:
   draft:
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15
+    outputs:
+      commit: ${{ steps.codigo.outputs.commit }}
     environment: ekko-release
     timeout-minutes: 150
     steps:
@@ -30,6 +34,7 @@ jobs:
           sudo rm -rf "$HOME/Library/Developer/CoreSimulator" /Library/Developer/CoreSimulator/Profiles/Runtimes
           df -h / | tail -1
       - name: Acesso só de leitura ao código privado
+        id: codigo
         env:
           DEPLOY_KEY: ${{ secrets.EKKO_SOURCE_DEPLOY_KEY }}
         run: |
@@ -41,6 +46,7 @@ jobs:
           git config --global url."git@github.com:luccapolizeli/plz-ekko".insteadOf "https://github.com/luccapolizeli/plz-ekko"
           git clone -q --depth 1 https://github.com/luccapolizeli/plz-ekko.git "$RUNNER_TEMP/source"
           echo "Código da main: $(git -C "$RUNNER_TEMP/source" log -1 --format=%h)"
+          echo "commit=$(git -C "$RUNNER_TEMP/source" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       # Pacotes, Electron e o programa do ditado guardados entre fabricações. Só esta automação (na main) grava o cache;
       # o npm confere cada pacote pelo package-lock.
       - name: Chave do que fica guardado
@@ -78,6 +84,52 @@ jobs:
             tail -15 "$log"
             exit 1
           fi
+      - name: Tirar a chave de leitura desta máquina
+        if: always()
+        run: rm -f ~/.ssh/ekko_source
+
+  servidor-linux:
+    needs: draft
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    environment: ekko-release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: O mesmo código do app do Mac
+        env:
+          DEPLOY_KEY: ${{ secrets.EKKO_SOURCE_DEPLOY_KEY }}
+          COMMIT: ${{ needs.draft.outputs.commit }}
+        run: |
+          test -n "$DEPLOY_KEY" && test -n "$COMMIT" || { echo 'Falta a chave de leitura ou o commit do rascunho.'; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/ekko_source && chmod 600 ~/.ssh/ekko_source
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf 'Host github.com\n  IdentityFile ~/.ssh/ekko_source\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+          git init -q "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" fetch -q --depth 1 git@github.com:luccapolizeli/plz-ekko.git "$COMMIT"
+          git -C "$RUNNER_TEMP/source" checkout -q FETCH_HEAD
+          rm -f ~/.ssh/ekko_source
+          echo "Código: $(git -C "$RUNNER_TEMP/source" log -1 --format=%h)"
+      - name: Fabricar a versão para servidores e anexar ao rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          log="$RUNNER_TEMP/servidor.log"
+          if ! bash "$RUNNER_TEMP/source/scripts/package-linux-server.sh" "$RUNNER_TEMP/dist-linux" > "$log" 2>&1; then
+            echo 'A versão para servidores falhou. Últimas linhas:'
+            tail -15 "$log"
+            exit 1
+          fi
+          tail -1 "$log"
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName,isDraft --jq 'map(select(.isDraft))[0].tagName')"
+          test -n "$tag" || { echo 'Não achei o rascunho da versão.'; exit 1; }
+          gh release upload "$tag" "$RUNNER_TEMP"/dist-linux/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Anexado ao rascunho $tag."
       - name: Tirar a chave de leitura desta máquina
         if: always()
         run: rm -f ~/.ssh/ekko_source

@@ -1,0 +1,72 @@
+name: Fabricar versão para servidores
+# A versão para servidores (ekko-server-linux-*.tar.gz, a que o install-linux.sh e o "Adicionar VPS" do app baixam),
+# em máquinas Linux do GitHub (x64 e arm64), anexada ao rascunho da versão. Roda sozinha depois do app do Mac
+# (fabricar-versao.yml) ou à mão, para refazer só esta parte de um rascunho que já existe:
+#   gh workflow run fabricar-servidor.yml --repo luccapolizeli/ekko-updates -f commit=<Ekko-Source-Commit do rascunho>
+# Espera a aprovação do dono (ambiente "ekko-release"). Nunca publica.
+on:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Ekko-Source-Commit do rascunho
+        required: true
+permissions:
+  contents: write
+jobs:
+  servidor-linux:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    environment: ekko-release
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: O mesmo código do app do Mac
+        env:
+          DEPLOY_KEY: ${{ secrets.EKKO_SOURCE_DEPLOY_KEY }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          test -n "$DEPLOY_KEY" && test -n "$COMMIT" || { echo 'Falta a chave de leitura ou o commit do rascunho.'; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/ekko_source && chmod 600 ~/.ssh/ekko_source
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf 'Host github.com\n  IdentityFile ~/.ssh/ekko_source\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+          git init -q "$RUNNER_TEMP/source"
+          git -C "$RUNNER_TEMP/source" fetch -q --depth 1 git@github.com:luccapolizeli/plz-ekko.git "$COMMIT"
+          git -C "$RUNNER_TEMP/source" checkout -q FETCH_HEAD
+          rm -f ~/.ssh/ekko_source
+          echo "Código: $(git -C "$RUNNER_TEMP/source" log -1 --format=%h)"
+      - name: Fabricar a versão para servidores e anexar ao rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Pacotes como o @vscode/ripgrep baixam do GitHub na instalação; sem se identificar, o GitHub recusa (403).
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          log="$RUNNER_TEMP/servidor.log"
+          if ! bash "$RUNNER_TEMP/source/scripts/package-linux-server.sh" "$RUNNER_TEMP/dist-linux" > "$log" 2>&1; then
+            echo 'A versão para servidores falhou. Últimas linhas:'
+            tail -15 "$log"
+            exit 1
+          fi
+          tail -1 "$log"
+          # O rascunho deste mesmo commit (nunca uma versão já publicada).
+          tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' | while read -r t; do
+            gh release view "$t" --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -q "Ekko-Source-Commit: $COMMIT" && { echo "$t"; break; }
+          done)"
+          test -n "$tag" || { echo 'Não achei o rascunho deste commit.'; exit 1; }
+          gh release upload "$tag" "$RUNNER_TEMP"/dist-linux/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Anexado ao rascunho $tag."
+      - name: Tirar a chave de leitura desta máquina
+        if: always()
+        run: rm -f ~/.ssh/ekko_source

@@ -66,6 +66,9 @@ jobs:
           done)"
           test -n "$tag" || { echo 'Não achei o rascunho deste commit.'; exit 1; }
           gh release upload "$tag" "$RUNNER_TEMP"/dist-linux/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          # Os instaladores do "Novo servidor" de um comando só (o app mostra .../releases/latest/download/install-server.sh),
+          # da mesma versão do pacote: o install-server.sh baixa os outros dois daqui.
+          gh release upload "$tag" "$RUNNER_TEMP"/source/scripts/{install-server.sh,install-linux.sh,prepare-vps.sh} --clobber --repo "$GITHUB_REPOSITORY"
           echo "Anexado ao rascunho $tag."
       - name: Tirar a chave de leitura desta máquina
         if: always()
